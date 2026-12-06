@@ -6,9 +6,6 @@ A fork of [libretro/libretro-fceumm](https://github.com/libretro/libretro-fceumm
 The 3D System games alternate left/right eye frames for shutter glasses.
 This core splits them up and shows both eyes at once.
 
-Supported games: Famicom Grand Prix II: 3D Hot Rally, Falsion, Highway Star, Cosmic Epsilon,
-JJ: Tobidase Daisakusen Part II, Attack Animal Gakuen, Fuuun Shourin Ken: Ankoku no Maou.
-
 ## Install
 
 Get `fceumm3D_libretro.dll` from [Releases](../../releases) and copy it to `RetroArch-Win64\cores`.
