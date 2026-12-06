@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h> /* FC3D v7 */
 #include <stdarg.h>
 #include <ctype.h>
 
@@ -150,6 +151,17 @@ RETRO_HW_RENDER_INTEFACE_GSKIT_PS2 *ps2 = NULL;
 extern void FCEU_ZapperSetTolerance(int t);
 
 static retro_video_refresh_t video_cb = NULL;
+static void fc3d_dual_reset(void); /* FC3D v2 */
+static void fc3d_auto_reset(void); /* FC3D v8 */
+static int fc3d_shift    = 0; /* FC3D v3: 視差調整（NESピクセル、+で奥へ） */
+static int fc3d_swap_opt = 0; /* FC3D v3: 左右入れ替え（コアオプション） */
+static int fc3d_anaglyph = 0; /* FC3D v7: 1=Dubois赤青アナグリフ, 0=サイドバイサイド */
+static int fc3d_auto_opt  = 1; /* FC3D v8: 1=対応ソフトの3DモードをONにする */
+static int fc3d_mode60   = 1; /* FC3D v4: 1=片目60fps（対応ソフトのみ）, 0=片目30fps */
+static int fc3d_dual_active = 0; /* FC3D v5: このフレームは裏実行で逆の目も取得済み */
+static int fc3d_flat        = 0; /* FC3D v10: この場面は両目に同じ画像を出す */
+static int fc3d_fill        = 0; /* FC3D v11: 片目だけ描画オフの画面下をもう片方の目で埋める */
+static int fc3d_pair_first  = -1; /* FC3D v5: 30fps時にペアの先頭になる目（生の信号値）。-1=自動 */
 static retro_input_poll_t poll_cb = NULL;
 static retro_input_state_t input_cb = NULL;
 static retro_audio_sample_batch_t audio_batch_cb = NULL;
@@ -1913,11 +1925,11 @@ void retro_get_system_info(struct retro_system_info *info)
    info->need_fullpath    = true;
    info->valid_extensions = "fds|nes|unf|unif";
 #ifdef GIT_VERSION
-   info->library_version  = "(SVN)" GIT_VERSION;
+   info->library_version  = "1.0" GIT_VERSION;
 #else
-   info->library_version  = "(SVN)";
+   info->library_version  = "1.0";
 #endif
-   info->library_name     = "FCEUmm";
+   info->library_name     = "FCEUmm 3D";
    info->block_extract    = false;
 }
 
@@ -1959,6 +1971,13 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
    info->geometry.base_height = height;
    info->geometry.max_height = NES_HEIGHT;
    info->geometry.aspect_ratio = get_aspect_ratio(width, height);
+   /* FC3D: side-by-side doubles width (max is always doubled so switching to anaglyph needs only SET_GEOMETRY) */
+   info->geometry.max_width    *= 2;
+   if (!fc3d_anaglyph)
+   {
+      info->geometry.base_width   *= 2;
+      info->geometry.aspect_ratio *= 2.0f;
+   }
    info->timing.sample_rate = (float)sndsamplerate;
    if (FSettings.PAL || dendy)
       info->timing.fps = NES_PAL_FPS;
@@ -2115,6 +2134,8 @@ void retro_deinit (void)
 
 void retro_reset(void)
 {
+   fc3d_dual_reset(); /* FC3D v2 */
+   fc3d_auto_reset(); /* FC3D v8 */
    /* Reset clears the turbo toggle phase so the rapid-fire cycle starts
     * at the same point every reset, matching how the core's other
     * input-poll state behaves on power-cycle.  Without this, a held
@@ -2518,6 +2539,34 @@ static void check_variables(bool startup)
    }
 #endif
 
+   var.key = "fceumm_fc3d_shift"; /* FC3D v3 */
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+      fc3d_shift = atoi(var.value);
+
+   var.key = "fceumm_fc3d_mode"; /* FC3D v4 */
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+      fc3d_mode60 = (strcmp(var.value, "30fps") != 0);
+
+   var.key = "fceumm_fc3d_swap"; /* FC3D v3 */
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+      fc3d_swap_opt = (strcmp(var.value, "enabled") == 0) ? 1 : 0;
+
+   var.key = "fceumm_fc3d_auto"; /* FC3D v8 */
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+      fc3d_auto_opt = (strcmp(var.value, "disabled") != 0);
+
+   var.key = "fceumm_fc3d_output"; /* FC3D v7 */
+   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+   {
+      int newval = (strcmp(var.value, "anaglyph") == 0) ? 1 : 0;
+      if (newval != fc3d_anaglyph)
+      {
+         fc3d_anaglyph = newval;
+         if (!audio_video_updated)
+            audio_video_updated = 1;
+      }
+   }
+
    var.key = "fceumm_aspect";
 
    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
@@ -2807,6 +2856,23 @@ static void add_suborkey_input(unsigned port, uint32_t variant, uint8_t *suborke
 
 static int mzx = 0, mzy = 0;
 
+/* FC3D v10: 光線銃/ポインタのX（-0x7FFF..0x7FFF）をサイドバイサイド画面の
+ * 指している側の半分の中の位置に直す。視差調整でずらした分も戻す。 */
+static int fc3d_gun_x(int raw)
+{
+   int x, a;
+   if (fc3d_anaglyph)
+      return raw;
+   x = (raw < 0) ? (raw + 0x7FFF) * 2 - 0x7FFF : raw * 2 - 0x7FFF;
+   a = fc3d_shift * 0xFFFE / 512;
+   x = (raw < 0) ? x + a : x - a;
+   if (x < -0x7FFF)
+      x = -0x7FFF;
+   else if (x > 0x7FFF)
+      x = 0x7FFF;
+   return x;
+}
+
 static void get_mouse_input(unsigned port, uint32_t variant, uint32_t *mousedata)
 {
    int min_width, min_height, max_width, max_height;
@@ -2872,6 +2938,7 @@ static void get_mouse_input(unsigned port, uint32_t variant, uint32_t *mousedata
       }
       else
       {
+         _x = fc3d_gun_x(_x); /* FC3D v10 */
          mousedata[0] = (_x + (0x7FFF + offset_x)) * max_width  / ((0x7FFF + offset_x) * 2);
          mousedata[1] = (_y + (0x7FFF + offset_y)) * max_height  / ((0x7FFF + offset_y) * 2);
       }
@@ -2947,7 +3014,7 @@ static void get_mouse_input(unsigned port, uint32_t variant, uint32_t *mousedata
       }
       else
       {
-         int _x = input_cb( port, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X );
+         int _x = fc3d_gun_x(input_cb( port, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X )); /* FC3D v10 */
          int _y = input_cb( port, RETRO_DEVICE_LIGHTGUN, 0, RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y );
 
          mousedata[0] = (_x + (0x7FFF + offset_x)) * max_width  / ((0x7FFF + offset_x) * 2);
@@ -3233,6 +3300,232 @@ static void FCEUD_Update(uint8_t *XBuf, int32_t *Buffer, int Count)
 {
 }
 
+/* ===== FC3D: Famicom 3D System side-by-side ===== */
+extern uint8_t fc3d_latch;
+#define FC3D_SWAP        0   /* 左右が常に逆なら 1 に */
+#define FC3D_2D_FRAMES   4   /* この回数トグルしなければ2Dとみなす */
+#define FC3D_MAX_W       1024
+#define FC3D_H           240
+static bpp_t fc3d_left [FC3D_MAX_W * FC3D_H];
+static bpp_t fc3d_right[FC3D_MAX_W * FC3D_H];
+static bpp_t fc3d_sbs  [FC3D_MAX_W * 2 * FC3D_H];
+static uint8_t  fc3d_prev  = 0;
+static unsigned fc3d_still = 999;
+static int      fc3d_capture_only = 0; /* v2: 裏実行の画像をバッファに入れるだけ */
+static uint8_t  fc3d_pending = 0;  /* v5: 前回表示後に更新された目（bit0=左, bit1=右） */
+static unsigned fc3d_wait    = 0;  /* v5: 前回表示からのフレーム数 */
+static unsigned fc3d_sbs_w = 0, fc3d_sbs_h = 0;
+static int      fc3d_sbs_mode = 0; /* v7: fc3d_sbs を作ったときの出力方式 */
+static bpp_t    fc3d_cap[FC3D_MAX_W * FC3D_H]; /* v9: 裏実行で取得した逆の目 */
+static uint8_t  fc3d_cap_eye = 0;
+
+/* v7: Dubois 最小二乗法の赤青アナグリフ（E. Dubois, 2001）。リニア値に適用する。
+ * 係数は x4096。行 = 出力 R,G,B、列 = 入力 R,G,B */
+static const int fc3d_dub_l[3][3] =
+{
+   {  1868,  2050,   722 },
+   {  -164,  -155,   -65 },
+   {   -62,   -84,   -22 },
+};
+static const int fc3d_dub_r[3][3] =
+{
+   {  -178,  -360,    -6 },
+   {  1550,  3005,   -76 },
+   {  -296,  -463,  5023 },
+};
+static uint16_t fc3d_lin[256];   /* 8ビットのガンマ値 -> リニア 0..4095 */
+static uint8_t  fc3d_enc[4096];  /* リニア 0..4095 -> 8ビットのガンマ値 */
+static int      fc3d_lut_ok = 0;
+
+/* 画素 <-> 8ビット成分（e = 下位の切り捨てビット数） */
+#define FC3D_C8(p, sh, e) ((e) ? (((((p) >> (sh)) & ((1u << (8 - (e))) - 1)) << (e)) | \
+                                  ((((p) >> (sh)) & ((1u << (8 - (e))) - 1)) >> (8 - 2 * (e)))) \
+                               : (((p) >> (sh)) & 0xFF))
+#define FC3D_PACK(r, g, b) (bpp_t)((((bpp_t)(r) >> RED_EXPAND) << RED_SHIFT) | \
+                                   (((bpp_t)(g) >> GREEN_EXPAND) << GREEN_SHIFT) | \
+                                   (((bpp_t)(b) >> BLUE_EXPAND) << BLUE_SHIFT))
+
+static void fc3d_anaglyph_row(bpp_t *dst, const bpp_t *l, const bpp_t *r, unsigned w)
+{
+   unsigned x, c;
+   if (!fc3d_lut_ok)
+   {
+      for (x = 0; x < 256; x++)
+         fc3d_lin[x] = (uint16_t)(pow(x / 255.0, 2.2) * 4095.0 + 0.5);
+      for (x = 0; x < 4096; x++)
+         fc3d_enc[x] = (uint8_t)(pow(x / 4095.0, 1.0 / 2.2) * 255.0 + 0.5);
+      fc3d_lut_ok = 1;
+   }
+   for (x = 0; x < w; x++)
+   {
+      int li[3], ri[3], o[3];
+      li[0] = fc3d_lin[FC3D_C8(l[x], RED_SHIFT, RED_EXPAND)];
+      li[1] = fc3d_lin[FC3D_C8(l[x], GREEN_SHIFT, GREEN_EXPAND)];
+      li[2] = fc3d_lin[FC3D_C8(l[x], BLUE_SHIFT, BLUE_EXPAND)];
+      ri[0] = fc3d_lin[FC3D_C8(r[x], RED_SHIFT, RED_EXPAND)];
+      ri[1] = fc3d_lin[FC3D_C8(r[x], GREEN_SHIFT, GREEN_EXPAND)];
+      ri[2] = fc3d_lin[FC3D_C8(r[x], BLUE_SHIFT, BLUE_EXPAND)];
+      for (c = 0; c < 3; c++)
+      {
+         int v = (fc3d_dub_l[c][0] * li[0] + fc3d_dub_l[c][1] * li[1] + fc3d_dub_l[c][2] * li[2] +
+                  fc3d_dub_r[c][0] * ri[0] + fc3d_dub_r[c][1] * ri[1] + fc3d_dub_r[c][2] * ri[2]) >> 12;
+         o[c] = fc3d_enc[v < 0 ? 0 : (v > 4095 ? 4095 : v)];
+      }
+      dst[x] = FC3D_PACK(o[0], o[1], o[2]);
+   }
+}
+
+/* v3: 1行を dx ピクセルずらしてコピー（はみ出した分は黒） */
+static void fc3d_row(bpp_t *dst, const bpp_t *src, unsigned w, int dx)
+{
+   if (dx >= (int)w || -dx >= (int)w)
+   {
+      memset(dst, 0, w * sizeof(bpp_t));
+      return;
+   }
+   if (dx >= 0)
+   {
+      memset(dst, 0, (size_t)dx * sizeof(bpp_t));
+      memcpy(dst + dx, src, (size_t)(w - dx) * sizeof(bpp_t));
+   }
+   else
+   {
+      memcpy(dst, src - dx, (size_t)(w + dx) * sizeof(bpp_t));
+      memset(dst + w + dx, 0, (size_t)(-dx) * sizeof(bpp_t));
+   }
+}
+
+/* v11: 画面の一番下から続く単色（描画オフ）の部分が始まる行 */
+static unsigned fc3d_blank_from(const bpp_t *buf, unsigned w, unsigned h)
+{
+   size_t i = (size_t)w * h;
+   bpp_t  c = buf[i - 1];
+   while (i > 0 && buf[i - 1] == c)
+      i--;
+   return (unsigned)((i + w - 1) / w);
+}
+
+/* v11: 3Dホットラリーは左目のフレームだけ画面下（情報表示）の描画を止めて
+ * CHR-RAMへの転送に使うので、実機でも情報表示は右目にしか見えない。
+ * 情報表示には奥行きがないので、片目だけ画面下が単色なら逆の目の同じ行で埋める。 */
+static void fc3d_fill_blank(unsigned w, unsigned h)
+{
+   unsigned yl = fc3d_blank_from(fc3d_left,  w, h);
+   unsigned yr = fc3d_blank_from(fc3d_right, w, h);
+
+   if (yl + 8 <= yr)
+      memcpy(fc3d_left  + (size_t)yl * w, fc3d_right + (size_t)yl * w, (size_t)(h - yl) * w * sizeof(bpp_t));
+   else if (yr + 8 <= yl)
+      memcpy(fc3d_right + (size_t)yr * w, fc3d_left  + (size_t)yr * w, (size_t)(h - yr) * w * sizeof(bpp_t));
+}
+
+static void fc3d_output(const void *data, unsigned w, unsigned h, size_t pitch)
+{
+   unsigned y;
+   uint8_t eye = (uint8_t)((fc3d_latch ^ FC3D_SWAP ^ fc3d_swap_opt) & 1);
+   size_t row = (size_t)w * sizeof(bpp_t);
+   const uint8_t *src = (const uint8_t *)data;
+
+   if (w > FC3D_MAX_W || h > FC3D_H)
+   {
+      if (!fc3d_capture_only)
+         video_cb(data, w, h, pitch);
+      return;
+   }
+
+   if (fc3d_capture_only)
+   {
+      for (y = 0; y < h; y++)
+         memcpy(fc3d_cap + (size_t)y * w, src + (size_t)y * pitch, row);
+      fc3d_cap_eye = eye;
+      return;
+   }
+
+   if (eye != fc3d_prev)
+      fc3d_still = 0;
+   else if (fc3d_still < 999)
+      fc3d_still++;
+   fc3d_prev = eye;
+
+   {
+      bpp_t *dst = (eye == 0) ? fc3d_left : fc3d_right;
+      int commit = 0;
+
+      if (fc3d_still >= FC3D_2D_FRAMES || fc3d_flat)
+      {
+         /* 2D表示中: 同じ画像を両目に */
+         for (y = 0; y < h; y++)
+         {
+            memcpy(fc3d_left  + (size_t)y * w, src + (size_t)y * pitch, row);
+            memcpy(fc3d_right + (size_t)y * w, src + (size_t)y * pitch, row);
+         }
+         fc3d_pending = 0;
+         commit = 1;
+      }
+      else
+      {
+         for (y = 0; y < h; y++)
+            memcpy(dst + (size_t)y * w, src + (size_t)y * pitch, row);
+
+         if (fc3d_dual_active)
+         {
+            /* 60fps: 逆の目は裏実行で取得済みなので毎フレーム確定。
+             * v9: 裏実行の画像が今の画像と全く同じなら、その場面は目で描き分けず
+             * 1フレームごとの動きで立体に見せている（コズミックイプシロンの発進場面など）。
+             * 逆の目は1フレーム前の画像のままにして、30fpsと同じ見え方にする。 */
+            if (fc3d_cap_eye != eye)
+            {
+               bpp_t *other = (eye == 0) ? fc3d_right : fc3d_left;
+               if (memcmp(fc3d_cap, dst, (size_t)w * h * sizeof(bpp_t)) != 0)
+                  memcpy(other, fc3d_cap, (size_t)w * h * sizeof(bpp_t));
+            }
+            fc3d_pending = 0;
+            commit = 1;
+         }
+         else
+         {
+            /* v5: 30fps: 左右両方が新しくなったときだけ表示を更新する */
+            uint8_t raw = (uint8_t)(fc3d_latch & 1);
+            fc3d_pending |= (uint8_t)(1u << eye);
+            fc3d_wait++;
+            if (fc3d_pending == 3 && (fc3d_pair_first < 0 || raw != (uint8_t)fc3d_pair_first))
+               commit = 1;
+            else if (fc3d_wait > 4)   /* 念のため: 長く揃わなければ強制更新 */
+               commit = 1;
+            if (commit)
+               fc3d_pending = 0;
+         }
+      }
+
+      if (commit || fc3d_sbs_w != w || fc3d_sbs_h != h || fc3d_sbs_mode != fc3d_anaglyph)
+      {
+         /* v3: 左目を左へ、右目を右へ a ピクセルずつずらす（+で全体が奥へ） */
+         int a = fc3d_shift * (int)w / 256 / 2;
+         if (fc3d_fill && commit)
+            fc3d_fill_blank(w, h); /* v11 */
+         for (y = 0; y < h; y++)
+         {
+            fc3d_row(fc3d_sbs + (size_t)y * w * 2,     fc3d_left  + (size_t)y * w, w, -a);
+            fc3d_row(fc3d_sbs + (size_t)y * w * 2 + w, fc3d_right + (size_t)y * w, w,  a);
+            /* v7: 行 y の合成結果は行 y 以前の元データ領域にしか重ならないので同じバッファに書ける */
+            if (fc3d_anaglyph)
+               fc3d_anaglyph_row(fc3d_sbs + (size_t)y * w, fc3d_sbs + (size_t)y * w * 2,
+                                 fc3d_sbs + (size_t)y * w * 2 + w, w);
+         }
+         fc3d_sbs_w = w;
+         fc3d_sbs_h = h;
+         fc3d_sbs_mode = fc3d_anaglyph;
+         fc3d_wait  = 0;
+      }
+   }
+
+   if (fc3d_anaglyph)
+      video_cb(fc3d_sbs, w, h, (size_t)w * sizeof(bpp_t));
+   else
+      video_cb(fc3d_sbs, w * 2, h, (size_t)w * 2 * sizeof(bpp_t));
+}
+/* ===== FC3D end ===== */
+
 static void retro_run_blit(uint8_t *gfx)
 {
 #ifdef PSP
@@ -3353,7 +3646,7 @@ static void retro_run_blit(uint8_t *gfx)
          int32_t h_offset = (crop_overscan_h_left ? NES_NTSC_OUT_WIDTH(crop_overscan_h_left) : 0);
          int32_t v_offset = crop_overscan_v_top;
          const bpp_t *in = ntsc_video_out + h_offset + NES_NTSC_WIDTH * v_offset;
-         video_cb(in, width, height, pitch);
+         fc3d_output(in, width, height, pitch); /* FC3D */
       }
    }
    else
@@ -3376,7 +3669,7 @@ static void retro_run_blit(uint8_t *gfx)
          fb.width  = width;
          fb.height = height;
          fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
-         if (environ_cb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb)
+         if (0 /* FC3D */ && environ_cb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb)
                && fb.format == active_pixformat
                && fb.data
                && (fb.pitch % sizeof(bpp_t)) == 0)
@@ -3485,14 +3778,222 @@ static void retro_run_blit(uint8_t *gfx)
             }
          }
 
-         video_cb(target, width, height, pitch);
+         fc3d_output(target, width, height, pitch); /* FC3D */
       }
    }
 #endif
 }
 
+/* ===== FC3D v2: 片目60fps（ステート巻き戻しで逆の目をもう1枚描く） ===== */
+typedef struct
+{
+   const char *name;
+   uint16_t sig_addr;       /* ゲーム判定用コードの位置 */
+   uint8_t  sig[8];
+   uint8_t  sig_len;
+   uint16_t eye_addr;       /* 目を決めているRAM変数 */
+   uint8_t  eye_mask;
+   int8_t   pair_first;     /* v5: 同じ場面の左右ペアの先頭になる目（生の信号値）。-1=自動 */
+   uint8_t  no_dual;        /* v5: 1=ゲーム処理が30Hzなので巻き戻し方式を使わない */
+   uint16_t flag_addr;      /* v8: ゲームの3Dモードフラグ（0=なし） */
+   uint8_t  flag_on;        /* v8: 3Dモード時の値（ゲーム開始時は0） */
+   uint8_t  depth;          /* v9: 巻き戻すフレーム数（0=1）。目ごとのずれが2フレーム遅れで出るゲームは2 */
+   uint16_t on_addr;        /* v9: ここが on_sig と一致するときだけ3Dフラグを書き換える（0=常に） */
+   uint8_t  on_sig[6];
+   uint8_t  on_len;
+   uint16_t flat_addr;      /* v10: ここが flat_sig と一致する場面は両目に同じ画像を出す */
+   uint8_t  flat_sig[2];
+   uint8_t  flat_len;
+   uint8_t  fill_blank;     /* v11: 1=片目だけ描画オフの画面下をもう片方の目で埋める */
+} fc3d_game_t;
+
+static const fc3d_game_t fc3d_games[] =
+{
+   /* ファルシオン: NMIで LDA $35 / EOR #$02 / STA $35 して $4016 へ */
+   /* v8: 各ゲームの3Dモードフラグ（SELECTやタイトルの操作で切り替わる変数）
+    *   ファルシオンは最初から3D。風雲少林拳はタイトルでA+STARTのときだけ $C6=1、
+    *   3Dホットラリーは $33（$7A=0 のとき $32 にコピーされる）。
+    *   JJ はSELECTで $2A が 0→1→2→1…（1=3D, 2=2D）になり、$2A から $EF を作る。
+    * v9: ハイウェイスターはタイトルと車選択の画面が3Dだと崩れるので、
+    *   レース用のPRGバンク（$8000 = 28 80 CA 81 35 84）のときだけ書き換える。
+    *   風雲少林拳は目ごとのずれが2フレーム遅れで画面に出るので2フレーム巻き戻す。
+    * v10: コズミックイプシロンの発進後の水しぶき場面（$B1-$B2 = $8343）は立体のずれがなく、
+    *   しぶきのアニメだけが目の切替と同じカウンタで左右交互に変わるので2Dとして出す。
+    * v11: 3Dホットラリーはレース中、左目のフレームだけ画面下の情報表示を描かない
+    *   （$2001=0 のままCHR-RAMへ転送している）ので、右目の情報表示で埋める。 */
+   { "Falsion", 0x9313, { 0xA5, 0x35, 0x49, 0x02, 0x85, 0x35 }, 6, 0x0035, 0x02, -1, 0, 0x0000, 0x00 },
+   /* アタックアニマル学園: NMI末尾で LDA $38 / EOR #$06 / STA $38（2と4を交互） */
+   { "Attack Animal Gakuen", 0xC19B, { 0xA5, 0x38, 0x49, 0x06, 0x85, 0x38 }, 6, 0x0038, 0x06, -1, 0, 0x0039, 0x01 },
+   /* ハイウェイスター: NMIでフレームカウンタ $29 の最下位ビットから目($35)を作る
+    *   LDA $29 / LSR A / LDA #$00 / SBC #$00 / STA $35 → $29 の bit0 を反転 */
+   /*   v5: ゲーム処理が2フレームに1回（左→右の順に同じ場面を描く）なので、
+    *   巻き戻し方式は使わず、左右ペアで揃えて表示する */
+   { "Highway Star", 0xC104, { 0xA5, 0x29, 0x4A, 0xA9, 0x00, 0xE9, 0x00, 0x85 }, 8, 0x0029, 0x01, 0, 1, 0x00E0, 0xFF,
+     0, 0x8000, { 0x28, 0x80, 0xCA, 0x81, 0x35, 0x84 }, 6 },
+   /* コズミックイプシロン: NMIで INC $31、目 = ($31<<1) & $6E & 2
+    *   LDA $31 / ASL A / AND $6E / AND #$02 → $31 の bit0 を反転 */
+   { "Cosmic Epsilon", 0xFF66, { 0xA5, 0x31, 0x0A, 0x25, 0x6E, 0x29, 0x02, 0x85 }, 8, 0x0031, 0x01, -1, 0, 0x006E, 0xFF,
+     0, 0, { 0 }, 0, 0x00B1, { 0x43, 0x83 }, 2 },
+   /* v6: JJ: NMIで INC $30（フレームカウンタ）、目 = $EF($FF=3D) + ($30 の bit0)
+    *   LDA $EF / BEQ / TAX / LDA $30 / LSR A → $30 の bit0 を反転 */
+   { "JJ", 0x8116, { 0xA5, 0xEF, 0xF0, 0x07, 0xAA, 0xA5, 0x30, 0x4A }, 8, 0x0030, 0x01, -1, 0, 0x002A, 0x01 },
+   /* v6: 風雲少林拳 暗黒の魔王: 毎フレーム $C7 = ($C7+1)&1（$C6=3D）、$C8-$D2 に目ごとのずらし量
+    *   LDA $C6 / BEQ / LDA $C7 / CLC / ADC #$01 → $C7 の bit0 を反転 */
+   { "Fuuun Shourin Ken", 0x74CA, { 0xA5, 0xC6, 0xF0, 0x66, 0xA5, 0xC7, 0x18, 0x69 }, 8, 0x00C7, 0x01, -1, 0, 0x00C6, 0x01, 2 },
+   /* v6: 3Dホットラリー: メインループで INC $1F（フレームカウンタ）、目 $1E = $1F & 1
+    *   LDA $1F / AND #$01 / STA $1E / INC $1D → $1F の bit0 を反転 */
+   { "3D Hot Rally", 0xDFA8, { 0xA5, 0x1F, 0x29, 0x01, 0x85, 0x1E, 0xE6, 0x1D }, 8, 0x001F, 0x01, -1, 0, 0x0033, 0x01,
+     0, 0, { 0 }, 0, 0, { 0 }, 0, 1 },
+};
+
+#define FC3D_MAX_DEPTH 2
+static uint8_t *fc3d_st[FC3D_MAX_DEPTH + 1] = { NULL }; /* v9: 各フレームの開始時点（リング） */
+static unsigned fc3d_st_head    = 0;     /* 今フレームの状態を入れる位置 */
+static unsigned fc3d_st_hist    = 0;     /* 今フレームより前の有効な状態の数 */
+static size_t   fc3d_st_size    = 0;
+
+static int fc3d_sig_match(uint16_t addr, const uint8_t *sig, unsigned len)
+{
+   unsigned i;
+   for (i = 0; i < len; i++)
+   {
+      uint32_t a = addr + i;
+      if (ARead[a](a) != sig[i])
+         return 0;
+   }
+   return 1;
+}
+
+static int fc3d_detect(void)
+{
+   unsigned g, i;
+   for (g = 0; g < sizeof(fc3d_games) / sizeof(fc3d_games[0]); g++)
+   {
+      const fc3d_game_t *G = &fc3d_games[g];
+      for (i = 0; i < G->sig_len; i++)
+      {
+         uint32_t a = G->sig_addr + i;
+         if (ARead[a](a) != G->sig[i])
+            break;
+      }
+      if (i == G->sig_len)
+         return (int)g;
+   }
+   return -1;
+}
+
+static void fc3d_dual_reset(void)
+{
+   fc3d_st_hist = 0;
+}
+
+/* ===== FC3D v8: 3Dモードを自動でONにする =====
+ * ゲームが3Dフラグを0（初期値の2D）にしたら3Dの値に書き換える。
+ * SELECTを押した直後にフラグが3Dの値から変わったときはユーザーが2Dを選んだとみなし、
+ * 再びSELECTで3Dに戻すまで書き換えない。 */
+static int      fc3d_user_off   = 0;
+static uint8_t  fc3d_flag_prev  = 0;
+static unsigned fc3d_sel_frames = 999; /* SELECTを最後に押してからのフレーム数 */
+
+static void fc3d_auto_reset(void)
+{
+   fc3d_user_off   = 0;
+   fc3d_flag_prev  = 0;
+   fc3d_sel_frames = 999;
+}
+
+static void fc3d_auto_on(int g)
+{
+   const fc3d_game_t *G;
+   uint8_t *flag;
+
+   if (input_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT))
+      fc3d_sel_frames = 0;
+   else if (fc3d_sel_frames < 999)
+      fc3d_sel_frames++;
+
+   if (g < 0 || !fc3d_auto_opt || !fc3d_games[g].flag_addr)
+      return;
+   G    = &fc3d_games[g];
+   flag = &RAM[G->flag_addr & 0x7FF];
+
+   if (fc3d_sel_frames < 4)
+   {
+      if (fc3d_flag_prev == G->flag_on && *flag != G->flag_on)
+         fc3d_user_off = 1;
+      else if (fc3d_flag_prev != G->flag_on && *flag == G->flag_on)
+         fc3d_user_off = 0;
+   }
+   if (!fc3d_user_off && *flag == 0 && fc3d_sig_match(G->on_addr, G->on_sig, G->on_len))
+      *flag = G->flag_on;
+   fc3d_flag_prev = *flag;
+}
+
+static int fc3d_dual_frame(int g)
+{
+   const fc3d_game_t *G = &fc3d_games[g];
+   size_t sz = retro_serialize_size();
+   unsigned depth = G->depth ? G->depth : 1;
+   unsigned n, k;
+   uint8_t *cur;
+   int captured = 0;
+
+   if (sz == 0)
+      return 0;
+   if (sz > fc3d_st_size)
+   {
+      for (k = 0; k <= FC3D_MAX_DEPTH; k++)
+      {
+         free(fc3d_st[k]);
+         fc3d_st[k] = (uint8_t *)malloc(sz);
+      }
+      fc3d_st_size = sz;
+      fc3d_st_hist = 0;
+      for (k = 0; k <= FC3D_MAX_DEPTH; k++)
+         if (!fc3d_st[k])
+         {
+            fc3d_st_size = 0;
+            return 0;
+         }
+   }
+
+   /* S_k: 今フレームの開始状態を保存 */
+   cur = fc3d_st[fc3d_st_head];
+   FCEUSS_Save_Mem(cur, fc3d_st_size);
+
+   if (fc3d_st_hist >= depth)
+   {
+      uint8_t *gfx_b;
+      int32_t *snd_b;
+      int32_t  ss_b = 0;
+
+      /* S_{k-depth} に戻して目の変数を反転し、depth+1 フレーム回す。
+       * 画面に出るスプライトやBGは前のフレームの処理で作られるので、
+       * その分さかのぼって逆の目にしないと正しい画像にならない。 */
+      FCEUSS_Load_Mem(fc3d_st[(fc3d_st_head + FC3D_MAX_DEPTH + 1 - depth) % (FC3D_MAX_DEPTH + 1)], fc3d_st_size);
+      RAM[G->eye_addr & 0x7FF] ^= G->eye_mask;
+      for (n = 0; n <= depth; n++)
+         FCEUI_Emulate(&gfx_b, &snd_b, &ss_b, 0);
+
+      fc3d_capture_only = 1;
+      retro_run_blit(gfx_b);
+      fc3d_capture_only = 0;
+
+      /* 本来の流れに戻す（音もゲーム進行もこちらが正） */
+      FCEUSS_Load_Mem(cur, fc3d_st_size);
+      captured = 1;
+   }
+
+   fc3d_st_head = (fc3d_st_head + 1) % (FC3D_MAX_DEPTH + 1);
+   if (fc3d_st_hist < FC3D_MAX_DEPTH)
+      fc3d_st_hist++;
+   return captured;
+}
+/* ===== FC3D v2 end ===== */
+
 void retro_run(void)
 {
+   int g;
    uint8_t *gfx;
    int32_t ssize = 0;
    bool updated  = false;
@@ -3501,7 +4002,20 @@ void retro_run(void)
       check_variables(false);
 
    FCEUD_UpdateInput();
+   g = fc3d_detect(); /* FC3D v2/v4/v5 */
+   {
+      fc3d_pair_first  = (g >= 0) ? fc3d_games[g].pair_first : -1;
+      fc3d_flat        = (g >= 0 && fc3d_games[g].flat_len &&
+                          fc3d_sig_match(fc3d_games[g].flat_addr, fc3d_games[g].flat_sig, fc3d_games[g].flat_len));
+      fc3d_fill        = (g >= 0 && fc3d_games[g].fill_blank); /* v11 */
+      fc3d_dual_active = 0;
+      if (g >= 0 && fc3d_mode60 && !fc3d_games[g].no_dual && !fc3d_flat)
+         fc3d_dual_active = fc3d_dual_frame(g);
+      else
+         fc3d_dual_reset();
+   }
    FCEUI_Emulate(&gfx, &sound, &ssize, 0);
+   fc3d_auto_on(g); /* FC3D v8 */
 
 #ifdef HAVE_HDPACK
    if (hdnes_active)
@@ -3563,6 +4077,7 @@ bool retro_unserialize(const void * data, size_t size)
    if (!data || size < 16 || size > retro_serialize_size() * 4)
       return false;
 
+   fc3d_dual_reset(); /* FC3D v2 */
    return FCEUSS_Load_Mem(data, size) != 0;
 }
 
@@ -4060,6 +4575,8 @@ bool retro_load_game(const struct retro_game_info *info)
    const uint8_t *content_data          = NULL;
    size_t content_size                  = 0;
    char content_path[2048]              = {0};
+
+   fc3d_auto_reset(); /* FC3D v8 */
 
    /* Attempt to fetch extended game info */
    if (environ_cb(RETRO_ENVIRONMENT_GET_GAME_INFO_EXT, &info_ext) && info_ext)

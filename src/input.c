@@ -90,8 +90,11 @@ static DECLFR(JPRead)
 	return(ret);
 }
 
+uint8_t fc3d_latch = 0; /* FC3D */
+
 static DECLFW(B4016)
 {
+	fc3d_latch = (V >> 1) & 1; /* FC3D */
 	if (FCExp)
 		if (FCExp->Write)
 			FCExp->Write(V & 7);
