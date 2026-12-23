@@ -1,0 +1,30 @@
+name: Build Android Core
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Find jni folder and build .so
+        run: |
+          JNI_DIR=$(find . -type d -name "jni" | head -n 1)
+          if [ -z "$JNI_DIR" ]; then
+            echo "No jni folder found in this repository."
+            exit 1
+          fi
+          echo "Found jni directory at: $JNI_DIR"
+          cd "$JNI_DIR"
+          $ANDROID_NDK_HOME/ndk-build
+
+      - name: Upload .so files
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-android-core
+          path: "**/libs/**/*.so"
